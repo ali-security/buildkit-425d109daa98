@@ -2,8 +2,10 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -185,6 +187,89 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../escape"}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.WithoutCancel(ctx))
+			ref = nil
+		}
+	}()
+
+	// the file must be written inside the snapshot, not next to it
+	dt, err := readFile(ctx, ref, "escape")
+	require.NoError(t, err)
+	require.Equal(t, []byte("content1"), dt)
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestHTTPGetFileNameTraversal(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name        string
+		url         string
+		filename    string
+		disposition string
+		want        string
+	}
+
+	tests := []testCase{
+		{name: "manual_traversal", url: "http://example.com/foo", filename: "../../etc/passwd", want: "passwd"},
+		{name: "manual_dot_dot", url: "http://example.com/foo", filename: "..", want: "download"},
+		{name: "disposition_dot_dot", url: "http://example.com/foo", disposition: `attachment; filename=".."`, want: "download"},
+		{name: "disposition_traversal", url: "http://example.com/foo", disposition: `attachment; filename="../../etc/passwd"`, want: "passwd"},
+		{name: "url_dot_dot", url: "http://example.com/%2e%2e", want: "download"},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{name: "url_windows_traversal", url: "http://example.com/..%5c..%5cescape", want: "escape"},
+		)
+	} else {
+		tests = append(tests,
+			testCase{name: "url_windows_traversal_literal", url: "http://example.com/..%5c..%5cescape", want: "..\\..\\escape"},
+		)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var resp *http.Response
+			if tt.disposition != "" {
+				resp = &http.Response{Header: http.Header{}}
+				resp.Header.Set("Content-Disposition", tt.disposition)
+			}
+			require.Equal(t, tt.want, getFileName(tt.url, tt.filename, resp))
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {
